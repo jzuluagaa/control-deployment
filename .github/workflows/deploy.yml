@@ -1,0 +1,223 @@
+name: CI/CD - Blue/Green Deploy (simulado en GitHub Actions)
+
+# Disparadores: push a main, tags vX.Y.Z, o ejecucion manual con version
+on:
+  push:
+    branches: [ main ]
+    tags:    [ 'v*.*.*' ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version del artefacto a desplegar'
+        required: true
+        default: '1.4.0'
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  PROJECT_PATH:   'src/DeployDemo.Api/DeployDemo.Api.csproj'
+  APP_NAME:       'DeployDemo.Api'
+  APP_VERSION:    ${{ github.event.inputs.version || '1.4.0' }}
+
+jobs:
+
+  # =========================================================
+  # FASE 1 - Preparacion del artefacto
+  # =========================================================
+  build-and-package:
+    name: Fase 1 - Build & Empaquetar artefacto v${{ github.event.inputs.version || '1.4.0' }}
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-name: ${{ steps.naming.outputs.artifact_name }}
+      version:       ${{ env.APP_VERSION }}
+    steps:
+      - name: Checkout codigo
+        uses: actions/checkout@v4
+
+      - name: Setup .NET ${{ env.DOTNET_VERSION }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore dependencias
+        run: dotnet restore ${{ env.PROJECT_PATH }}
+
+      - name: Build (Release)
+        run: dotnet build ${{ env.PROJECT_PATH }} --configuration Release --no-restore /p:Version=${{ env.APP_VERSION }}
+
+      - name: Tests unitarios (placeholder)
+        run: echo "No hay proyecto de tests unitarios. Smoke tests se ejecutan post-deploy."
+
+      - name: Definir nombre del artefacto
+        id: naming
+        run: |
+          NAME="${{ env.APP_NAME }}-${{ env.APP_VERSION }}"
+          echo "artifact_name=$NAME" >> $GITHUB_OUTPUT
+          echo "Nombre final del artefacto: $NAME.zip"
+
+      - name: Publicar (dotnet publish)
+        run: |
+          dotnet publish ${{ env.PROJECT_PATH }} \
+            --configuration Release \
+            --no-build \
+            /p:Version=${{ env.APP_VERSION }} \
+            -o ./publish
+
+      - name: Empaquetar artefacto (.zip)
+        run: |
+          mkdir -p artifacts
+          cd publish
+          zip -r "../artifacts/${{ steps.naming.outputs.artifact_name }}.zip" .
+          cd ..
+          ls -la artifacts/
+          echo "Comando usado: dotnet publish + zip"
+          echo "Artefacto final: artifacts/${{ steps.naming.outputs.artifact_name }}.zip"
+
+      - name: Publicar artefacto al repositorio de artefactos de GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.naming.outputs.artifact_name }}
+          path: artifacts/${{ steps.naming.outputs.artifact_name }}.zip
+          retention-days: 30
+
+  # =========================================================
+  # FASE 2 + 3 (parte 1) - Deploy a STAGING (slot Blue)
+  # =========================================================
+  deploy-staging:
+    name: Fase 2 y 3 - Deploy STAGING (slot Blue)
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: http://localhost:8081
+    env:
+      ASPNETCORE_ENVIRONMENT: Staging
+      # Secrets se inyectan desde GitHub Secrets - NUNCA en el codigo
+      DB_CONNECTION: ${{ secrets.DB_CONNECTION_STAGING || 'Server=stg-db;Database=demo;User=app;Password=***' }}
+    steps:
+      - name: Checkout codigo
+        uses: actions/checkout@v4
+
+      - name: Descargar artefacto v${{ needs.build-and-package.outputs.version }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-and-package.outputs.artifact-name }}
+          path: ./artifact
+
+      - name: Mostrar configuracion por ambiente
+        run: |
+          echo "Ambiente:        $ASPNETCORE_ENVIRONMENT"
+          echo "Version:         ${{ needs.build-and-package.outputs.version }}"
+          echo "Feature flag NewPricing: true (definido en appsettings.Staging.json)"
+          echo "Secret DB_CONNECTION: $(echo $DB_CONNECTION | sed 's/Password=[^;]*/Password=***/')"
+
+      - name: Setup .NET para correr el slot
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Desempaquetar y arrancar slot BLUE (staging)
+        run: |
+          unzip -q ./artifact/${{ needs.build-and-package.outputs.artifact-name }}.zip -d ./blue
+          cd blue
+          nohup dotnet DeployDemo.Api.dll --urls "http://0.0.0.0:8081" > ../blue.log 2>&1 &
+          echo $! > ../blue.pid
+          echo "Slot BLUE arrancado en :8081 (PID $(cat ../blue.pid))"
+          sleep 5
+
+      - name: Smoke tests + health checks (Fase 4 - parcial sobre staging)
+        run: |
+          chmod +x ./tests/smoke-tests.sh
+          ./tests/smoke-tests.sh "http://localhost:8081" "${{ needs.build-and-package.outputs.version }}" "Staging"
+
+      - name: Logs del slot BLUE
+        if: always()
+        run: |
+          echo "=== blue.log ==="
+          cat blue.log || true
+
+      - name: Detener slot BLUE
+        if: always()
+        run: |
+          if [ -f blue.pid ]; then kill $(cat blue.pid) 2>/dev/null || true; fi
+
+  # =========================================================
+  # FASE 3 (parte 2) - SWAP Blue -> Green (produccion)
+  # =========================================================
+  deploy-production:
+    name: Fase 3 - SWAP a PRODUCCION (slot Green)
+    needs: [ build-and-package, deploy-staging ]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: http://localhost:8080
+    env:
+      ASPNETCORE_ENVIRONMENT: Production
+      DB_CONNECTION: ${{ secrets.DB_CONNECTION_PROD || 'Server=prd-db;Database=demo;User=app;Password=***' }}
+    steps:
+      - name: Checkout codigo
+        uses: actions/checkout@v4
+
+      - name: Descargar artefacto v${{ needs.build-and-package.outputs.version }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-and-package.outputs.artifact-name }}
+          path: ./artifact
+
+      - name: Mostrar configuracion por ambiente
+        run: |
+          echo "Ambiente:        $ASPNETCORE_ENVIRONMENT"
+          echo "Version a promover: ${{ needs.build-and-package.outputs.version }}"
+          echo "Estrategia: BLUE/GREEN - Swap del slot staging al slot production"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Arrancar slot GREEN (nueva produccion)
+        run: |
+          unzip -q ./artifact/${{ needs.build-and-package.outputs.artifact-name }}.zip -d ./green
+          cd green
+          nohup dotnet DeployDemo.Api.dll --urls "http://0.0.0.0:8080" > ../green.log 2>&1 &
+          echo $! > ../green.pid
+          echo "Slot GREEN arrancado en :8080 (PID $(cat ../green.pid))"
+          sleep 5
+
+      - name: Simular SWAP (Blue staging -> Green production)
+        run: |
+          echo "==============================================="
+          echo "  SWAP REALIZADO"
+          echo "  - Slot anterior (Blue) queda como rollback"
+          echo "  - Slot Green ahora recibe 100% del trafico"
+          echo "  - Version desplegada: ${{ needs.build-and-package.outputs.version }}"
+          echo "==============================================="
+
+      - name: Verificacion post-despliegue (Fase 4)
+        run: |
+          chmod +x ./tests/smoke-tests.sh
+          ./tests/smoke-tests.sh "http://localhost:8080" "${{ needs.build-and-package.outputs.version }}" "Production"
+
+      - name: Medir latencia p95 (basico)
+        run: |
+          echo "Midiendo 50 requests a /health para estimar p95..."
+          times=""
+          for i in $(seq 1 50); do
+            t=$(curl -o /dev/null -s -w "%{time_total}" http://localhost:8080/health)
+            times="$times $t"
+          done
+          echo $times | tr ' ' '\n' | sort -n | awk 'BEGIN{c=0}{a[c++]=$1}END{p=int(c*0.95); printf "p95 latencia /health: %.4fs\n", a[p]}'
+
+      - name: Logs del slot GREEN
+        if: always()
+        run: |
+          echo "=== green.log ==="
+          cat green.log || true
+
+      - name: Detener slot GREEN
+        if: always()
+        run: |
+          if [ -f green.pid ]; then kill $(cat green.pid) 2>/dev/null || true; fi
+
+      - name: Resumen del despliegue
+        run: |
+          echo "Despliegue Blue/Green v${{ needs.build-and-package.outputs.version }} completado OK"
